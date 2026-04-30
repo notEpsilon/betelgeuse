@@ -1,23 +1,27 @@
 use std::{
     cell::RefCell,
-    collections::VecDeque,
     ffi::CString,
     io,
     mem::{self, MaybeUninit},
-    net::SocketAddr,
-    os::{fd::RawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, IntoRawFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     rc::Rc,
 };
-
-use log::trace;
 
 use crate::{
     AcceptCompletion, AcceptOp, CompletionInner, FsyncCompletion, FsyncOp, IO, IOFile, IOLoop,
     IOSocket, MkdirCompletion, MkdirOp, OpenOptions, Operation, PReadCompletion, PReadOp,
     PWriteCompletion, PWriteOp, RecvCompletion, RecvOp, SendCompletion, SendOp, SizeCompletion,
     SizeOp,
+    sys::{
+        self,
+        fs::{OsFile, RawOsFile},
+        net::{OsSocket, RawOsSocket},
+    },
 };
 
 enum SocketKind {
@@ -25,151 +29,56 @@ enum SocketKind {
     Stream,
 }
 
-struct OwnedFd {
-    fd: RawFd,
-}
-
-impl OwnedFd {
-    fn new(fd: RawFd) -> Self {
-        Self { fd }
-    }
-
-    fn raw(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl Drop for OwnedFd {
-    fn drop(&mut self) {
-        trace!("close fd={}", self.fd);
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
-
-struct DarwinState {
-    kq: RawFd,
+struct KqueueState {
+    kq: RawOsFile,
     queued: VecDeque<NonNull<CompletionInner>>,
 }
 
-impl Drop for DarwinState {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.kq);
-        }
-    }
+struct KqueueFile {
+    state: Rc<RefCell<KqueueState>>,
+    fd: Rc<OsFile>,
 }
 
-struct DarwinFile {
-    state: Rc<RefCell<DarwinState>>,
-    fd: Rc<OwnedFd>,
-}
-
-struct DarwinSocket {
-    state: Rc<RefCell<DarwinState>>,
-    fd: Rc<RefCell<Option<Rc<OwnedFd>>>>,
+struct KqueueSocket {
+    state: Rc<RefCell<KqueueState>>,
+    fd: Rc<RefCell<Option<Rc<OsSocket>>>>,
     kind: Rc<RefCell<Option<SocketKind>>>,
 }
 
-pub struct DarwinIO {
-    state: Rc<RefCell<DarwinState>>,
+pub struct KqueueIO {
+    state: Rc<RefCell<KqueueState>>,
 }
 
 enum PollResult {
     Wait,
+
     Retry,
+
     /// Backend wrote the typed result directly into the wrapping completion.
     Done,
 }
 
-impl DarwinIO {
+impl KqueueIO {
     pub fn new() -> io::Result<Self> {
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // Create an owned handle.
+        let kq = unsafe { OsFile::from_raw_fd(syscall!(kqueue())?) };
+
+        // This is safe because if the `fcntl` failed, kq is dropped and closed.
+        syscall!(fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
+
         Ok(Self {
-            state: Rc::new(RefCell::new(DarwinState {
-                kq,
+            state: Rc::new(RefCell::new(KqueueState {
+                kq: kq.into_raw_fd(), // Consume the owned handle and self-manage the raw fd.
+                // NOTE: do we want to change this so that the state actually
+                // owns the underlying kqueue fd?
                 queued: VecDeque::new(),
             })),
         })
     }
 
-    fn open_fd(path: &Path, options: OpenOptions) -> io::Result<Rc<OwnedFd>> {
-        let path = c_string(path)?;
-        let mut flags = libc::O_CLOEXEC;
-        match (options.read, options.write) {
-            (true, true) => flags |= libc::O_RDWR,
-            (true, false) => flags |= libc::O_RDONLY,
-            (false, true) => flags |= libc::O_WRONLY,
-            (false, false) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "open requires read and/or write access",
-                ));
-            }
-        }
-        if options.create {
-            flags |= libc::O_CREAT;
-        }
-        if options.truncate {
-            flags |= libc::O_TRUNC;
-        }
-        trace!("open path={} flags=0x{flags:x}", path.to_string_lossy());
-        let fd = unsafe { libc::open(path.as_ptr(), flags, 0o644) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        trace!("open ok fd={fd}");
-        Ok(Rc::new(OwnedFd::new(fd)))
-    }
-
-    fn socket_fd(addr: SocketAddr) -> io::Result<Rc<OwnedFd>> {
-        let domain = match addr {
-            SocketAddr::V4(_) => libc::AF_INET,
-            SocketAddr::V6(_) => libc::AF_INET6,
-        };
-        trace!("socket domain={domain} type=SOCK_STREAM");
-        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        if let Err(err) = set_nonblocking_and_cloexec(fd).and_then(|_| set_no_sigpipe(fd)) {
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(err);
-        }
-
-        if matches!(addr, SocketAddr::V6(_)) {
-            let off: libc::c_int = 0;
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_V6ONLY,
-                    (&off as *const libc::c_int).cast(),
-                    mem::size_of_val(&off) as libc::socklen_t,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    libc::close(fd);
-                }
-                return Err(err);
-            }
-        }
-        Ok(Rc::new(OwnedFd::new(fd)))
-    }
-
-    fn watch_fd(kq: RawFd, c: NonNull<CompletionInner>, op: &Operation) -> io::Result<()> {
+    fn watch_fd(kq: RawOsFile, c: NonNull<CompletionInner>, op: &Operation) -> io::Result<()> {
         let (fd, filter) = match op {
-            Operation::Accept(op) => (op.fd, libc::EVFILT_READ),
-            Operation::Recv(op) => (op.fd, libc::EVFILT_READ),
+            Operation::Accept(op) | Operation::Recv(op) => (op.fd, libc::EVFILT_READ),
             Operation::Send(op) => (op.fd, libc::EVFILT_WRITE),
             _ => {
                 return Err(io::Error::new(
@@ -181,112 +90,95 @@ impl DarwinIO {
 
         let mut change = libc::kevent {
             ident: fd as libc::uintptr_t,
-            filter,
-            flags: (libc::EV_ADD | libc::EV_ONESHOT) as u16,
-            fflags: 0,
-            data: 0,
-            udata: c.as_ptr().cast(),
+            filter, // NOTE: should we cast here to platform-specific uint type, or leave it to libc
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            udata: c.as_ptr() as *mut libc::c_void,
+            ..unsafe { mem::zeroed() }
         };
 
-        let rc = unsafe {
-            libc::kevent(
-                kq,
-                &mut change,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        syscall!(kevent(kq, &mut change, 1, ptr::null_mut(), 0, ptr::null()))?;
+
         Ok(())
     }
 }
 
-impl IOFile for DarwinFile {
+impl IOFile for KqueueFile {
     fn pread(&self, c: &mut PReadCompletion, len: usize, offset: u64) -> io::Result<()> {
         let inner = c.inner_mut();
+
         inner.prepare(Operation::PRead(PReadOp {
-            fd: self.fd.raw(),
+            fd: self.fd.as_raw_fd(),
             buf: vec![0_u8; len],
             offset,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn pwrite(&self, c: &mut PWriteCompletion, buf: Vec<u8>, offset: u64) -> io::Result<()> {
         let inner = c.inner_mut();
+
         inner.prepare(Operation::PWrite(PWriteOp {
-            fd: self.fd.raw(),
+            fd: self.fd.as_raw_fd(),
             buf,
             offset,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn fsync(&self, c: &mut FsyncCompletion) -> io::Result<()> {
         let inner = c.inner_mut();
-        inner.prepare(Operation::Fsync(FsyncOp { fd: self.fd.raw() }));
+
+        inner.prepare(Operation::Fsync(FsyncOp {
+            fd: self.fd.as_raw_fd(),
+        }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn size(&self, c: &mut SizeCompletion) -> io::Result<()> {
         let inner = c.inner_mut();
-        inner.prepare(Operation::Size(SizeOp { fd: self.fd.raw() }));
+
+        inner.prepare(Operation::Size(SizeOp {
+            fd: self.fd.as_raw_fd(),
+        }));
         queue(&self.state, inner);
+
         Ok(())
     }
 }
 
-fn queue(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner) {
-    c.mark_submitted();
-    state.borrow_mut().queued.push_back(NonNull::from(c));
-}
-
-impl IOSocket for DarwinSocket {
+impl IOSocket for KqueueSocket {
     fn bind(&self, addr: SocketAddr) -> io::Result<()> {
-        let fd = DarwinIO::socket_fd(addr)?;
-        trace!("bind setup fd={} addr={addr}", fd.raw());
+        let fd = sys::net::open_socket(addr)?;
+        trace!("bind setup fd={} addr={addr}", fd.as_raw_fd());
 
-        let on: libc::c_int = 1;
-        let rc = unsafe {
-            libc::setsockopt(
-                fd.raw(),
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                (&on as *const libc::c_int).cast(),
-                mem::size_of_val(&on) as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        syscall!(setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&1 as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        ))?;
 
         let (storage, len) = socket_addr_to_raw(addr);
         trace!("bind fd={} addr={} len={len}", fd.raw(), addr);
-        let rc = unsafe {
-            libc::bind(
-                fd.raw(),
-                (&storage as *const libc::sockaddr_storage).cast(),
-                len,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
 
-        let rc = unsafe { libc::listen(fd.raw(), 128) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        syscall!(bind(
+            fd.as_raw_fd(),
+            (&storage as *const libc::sockaddr_storage).cast(),
+            len,
+        ))?;
 
-        *self.fd.borrow_mut() = Some(fd);
+        syscall!(listen(fd.as_raw_fd(), 128))?;
+
+        *self.fd.borrow_mut() = Some(Rc::new(fd));
         *self.kind.borrow_mut() = Some(SocketKind::Listener);
+
         Ok(())
     }
 
@@ -297,13 +189,15 @@ impl IOSocket for DarwinSocket {
                 .borrow()
                 .as_ref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "listener is closed"))?
-                .raw(),
+                .as_raw_fd(),
+
             Some(SocketKind::Stream) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "accept called on stream socket",
                 ));
             }
+
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -311,9 +205,12 @@ impl IOSocket for DarwinSocket {
                 ));
             }
         };
+
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Accept(AcceptOp { fd }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
@@ -325,7 +222,8 @@ impl IOSocket for DarwinSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "recv called on closed socket")
             })?
-            .raw();
+            .as_raw_fd();
+
         match &*self.kind.borrow() {
             Some(SocketKind::Stream) => {}
             Some(SocketKind::Listener) => {
@@ -343,12 +241,14 @@ impl IOSocket for DarwinSocket {
         }
 
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Recv(RecvOp {
             fd,
             buf: vec![0_u8; len],
             flags: libc::MSG_DONTWAIT,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
@@ -360,7 +260,8 @@ impl IOSocket for DarwinSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "send called on closed socket")
             })?
-            .raw();
+            .as_raw_fd();
+
         match &*self.kind.borrow() {
             Some(SocketKind::Stream) => {}
             Some(SocketKind::Listener) => {
@@ -378,12 +279,14 @@ impl IOSocket for DarwinSocket {
         }
 
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Send(SendOp {
             fd,
             buf,
             flags: libc::MSG_DONTWAIT,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
@@ -395,7 +298,8 @@ impl IOSocket for DarwinSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "set_nodelay on closed socket")
             })?
-            .raw();
+            .as_raw_fd();
+
         match &*self.kind.borrow() {
             Some(SocketKind::Stream) => {}
             Some(SocketKind::Listener) => {
@@ -411,19 +315,17 @@ impl IOSocket for DarwinSocket {
                 ));
             }
         }
+
         let value: libc::c_int = if on { 1 } else { 0 };
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_NODELAY,
-                (&value as *const libc::c_int).cast(),
-                mem::size_of_val(&value) as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+
+        syscall!(setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&value as *const libc::c_int).cast(),
+            mem::size_of_val(&value) as libc::socklen_t,
+        ))?;
+
         Ok(())
     }
 
@@ -433,16 +335,16 @@ impl IOSocket for DarwinSocket {
     }
 }
 
-impl IO for DarwinIO {
+impl IO for KqueueIO {
     fn open(&self, path: &Path, options: OpenOptions) -> io::Result<Box<dyn IOFile>> {
-        Ok(Box::new(DarwinFile {
+        Ok(Box::new(KqueueFile {
             state: self.state.clone(),
-            fd: Self::open_fd(path, options)?,
+            fd: Rc::new(sys::fs::open_file(path, options)?),
         }))
     }
 
     fn socket(&self) -> io::Result<Box<dyn IOSocket>> {
-        Ok(Box::new(DarwinSocket {
+        Ok(Box::new(KqueueSocket {
             state: self.state.clone(),
             fd: Rc::new(RefCell::new(None)),
             kind: Rc::new(RefCell::new(None)),
@@ -451,24 +353,26 @@ impl IO for DarwinIO {
 
     fn mkdir(&self, c: &mut MkdirCompletion, path: &Path, mode: u32) -> io::Result<()> {
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Mkdir(MkdirOp {
             path: c_string(path)?,
             mode,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn backend_name(&self) -> &'static str {
-        "darwin"
+        "kqueue"
     }
 }
 
-impl IOLoop for DarwinIO {
+impl IOLoop for KqueueIO {
     fn step(&self) -> io::Result<bool> {
         let mut progressed = false;
-
         let queued_len = self.state.borrow().queued.len();
+
         for _ in 0..queued_len {
             let completion_ptr = self
                 .state
@@ -476,6 +380,7 @@ impl IOLoop for DarwinIO {
                 .queued
                 .pop_front()
                 .expect("pending length checked above");
+
             let completion = unsafe { completion_ptr.as_ptr().as_mut().expect("non-null") };
 
             match execute_completion(&self.state, completion) {
@@ -488,6 +393,7 @@ impl IOLoop for DarwinIO {
                 }
                 PollResult::Done => {}
             }
+
             progressed = true;
         }
 
@@ -497,19 +403,16 @@ impl IOLoop for DarwinIO {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let n = unsafe {
-            libc::kevent(
-                kq,
-                std::ptr::null(),
-                0,
-                events.as_mut_ptr(),
-                events.len() as i32,
-                &timeout,
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+
+        let n = syscall!(kevent(
+            kq,
+            ptr::null(),
+            0,
+            events.as_mut_ptr(),
+            events.len() as i32,
+            &timeout,
+        ))?;
+
         if n > 0 {
             progressed = true;
         }
@@ -564,32 +467,39 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::Accept(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                let accepted =
-                    unsafe { libc::accept(op.fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-                if accepted < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock {
+
+                match syscall!(accept(op.fd, ptr::null_mut(), ptr::null_mut())) {
+                    Ok(accepted) => {
+                        match set_nonblocking_and_cloexec(accepted)
+                            .and_then(|_| set_no_sigpipe(accepted))
+                        {
+                            Ok(_) => Ok(Box::new(KqueueSocket {
+                                state: state.clone(),
+                                fd: Rc::new(RefCell::new(Some(Rc::new(unsafe {
+                                    OsSocket::from_raw_fd(accepted)
+                                })))),
+                                kind: Rc::new(RefCell::new(Some(SocketKind::Stream))),
+                            }) as Box<dyn IOSocket>),
+
+                            Err(err) => {
+                                let _ = syscall!(close(accepted));
+                                Err(err)
+                            }
+                        }
+                    }
+
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
                         return PollResult::Wait;
                     }
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
-                } else if let Err(err) =
-                    set_nonblocking_and_cloexec(accepted).and_then(|_| set_no_sigpipe(accepted))
-                {
-                    unsafe {
-                        libc::close(accepted);
-                    }
-                    Err(err)
-                } else {
-                    Ok(Box::new(DarwinSocket {
-                        state: state.clone(),
-                        fd: Rc::new(RefCell::new(Some(Rc::new(OwnedFd::new(accepted))))),
-                        kind: Rc::new(RefCell::new(Some(SocketKind::Stream))),
-                    }) as Box<dyn IOSocket>)
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { AcceptCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -598,23 +508,30 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::Recv(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                let rc = unsafe {
-                    libc::recv(op.fd, op.buf.as_mut_ptr().cast(), op.buf.len(), op.flags)
-                };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock {
+
+                match syscall!(recv(
+                    op.fd,
+                    op.buf.as_mut_ptr().cast(),
+                    op.buf.len(),
+                    op.flags
+                )) {
+                    Ok(received) => {
+                        op.buf.truncate(received as usize);
+                        Ok(mem::take(&mut op.buf))
+                    }
+
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
                         return PollResult::Wait;
                     }
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
-                } else {
-                    op.buf.truncate(rc as usize);
-                    Ok(mem::take(&mut op.buf))
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { RecvCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -623,21 +540,22 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::Send(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                let rc =
-                    unsafe { libc::send(op.fd, op.buf.as_ptr().cast(), op.buf.len(), op.flags) };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock {
+
+                match syscall!(send(op.fd, op.buf.as_ptr().cast(), op.buf.len(), op.flags)) {
+                    Ok(sent) => Ok(sent as usize),
+
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
                         return PollResult::Wait;
                     }
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
-                } else {
-                    Ok(rc as usize)
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { SendCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -646,25 +564,26 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::PRead(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                let rc = unsafe {
-                    libc::pread(
-                        op.fd,
-                        op.buf.as_mut_ptr().cast(),
-                        op.buf.len(),
-                        op.offset as libc::off_t,
-                    )
-                };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                match syscall!(pread(
+                    op.fd,
+                    op.buf.as_mut_ptr().cast(),
+                    op.buf.len(),
+                    op.offset as libc::off_t
+                )) {
+                    Ok(n) => {
+                        op.buf.truncate(n as usize);
+                        Ok(mem::take(&mut op.buf))
+                    }
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
-                } else {
-                    op.buf.truncate(rc as usize);
-                    Ok(mem::take(&mut op.buf))
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { PReadCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -673,24 +592,23 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::PWrite(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                let rc = unsafe {
-                    libc::pwrite(
-                        op.fd,
-                        op.buf.as_ptr().cast(),
-                        op.buf.len(),
-                        op.offset as libc::off_t,
-                    )
-                };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                match syscall!(pwrite(
+                    op.fd,
+                    op.buf.as_ptr().cast(),
+                    op.buf.len(),
+                    op.offset as libc::off_t
+                )) {
+                    Ok(n) => Ok(n as usize),
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
-                } else {
-                    Ok(rc as usize)
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { PWriteCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -699,17 +617,18 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::Fsync(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                let rc = unsafe { libc::fsync(op.fd) };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                match syscall!(fsync(op.fd)) {
+                    Ok(_) => Ok(()),
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
-                } else {
-                    Ok(())
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { FsyncCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -718,14 +637,19 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::Size(op) = c.operation_mut() else {
                     unreachable!()
                 };
+
                 let mut stat = MaybeUninit::<libc::stat>::uninit();
-                if unsafe { libc::fstat(op.fd, stat.as_mut_ptr()) } == 0 {
-                    let stat = unsafe { stat.assume_init() };
-                    Ok(stat.st_size as u64)
-                } else {
-                    Err(io::Error::last_os_error())
+
+                match syscall!(fstat(op.fd, stat.as_mut_ptr())) {
+                    Ok(_) => {
+                        let stat = unsafe { stat.assume_init() };
+                        Ok(stat.st_size as u64)
+                    }
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { SizeCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
@@ -734,21 +658,28 @@ fn execute_completion(state: &Rc<RefCell<DarwinState>>, c: &mut CompletionInner)
                 let Operation::Mkdir(op) = c.operation_mut() else {
                     unreachable!()
                 };
-                if unsafe { libc::mkdir(op.path.as_ptr(), op.mode as libc::mode_t) } == 0 {
-                    Ok(())
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EINTR) {
+
+                match syscall!(mkdir(op.path.as_ptr(), op.mode as libc::mode_t)) {
+                    Ok(_) => Ok(()),
+
+                    Err(ref err) if err.raw_os_error() == Some(libc::EINTR) => {
                         return PollResult::Retry;
                     }
-                    Err(err)
+
+                    Err(err) => Err(err),
                 }
             };
+
             unsafe { MkdirCompletion::from_inner_mut(c) }.complete(result);
             PollResult::Done
         }
         Operation::Nop => PollResult::Done,
     }
+}
+
+fn queue(state: &Rc<RefCell<KqueueState>>, c: &mut CompletionInner) {
+    c.mark_submitted();
+    state.borrow_mut().queued.push_back(NonNull::from(c));
 }
 
 fn c_string(path: &Path) -> io::Result<CString> {
@@ -772,21 +703,21 @@ fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::sockle
                 },
                 sin_zero: [0; 8],
             };
+
             let mut storage = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
+
             unsafe {
                 std::ptr::write(
                     (&mut storage as *mut libc::sockaddr_storage).cast(),
                     sockaddr,
                 );
             }
-            (
-                storage,
-                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
+
+            (storage, size_of::<libc::sockaddr_in>() as libc::socklen_t)
         }
         SocketAddr::V6(addr) => {
             let sockaddr = libc::sockaddr_in6 {
-                sin6_len: mem::size_of::<libc::sockaddr_in6>() as u8,
+                sin6_len: size_of::<libc::sockaddr_in6>() as u8,
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: addr.port().to_be(),
                 sin6_flowinfo: addr.flowinfo(),
@@ -795,54 +726,39 @@ fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::sockle
                 },
                 sin6_scope_id: addr.scope_id(),
             };
+
             let mut storage = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
+
             unsafe {
                 std::ptr::write(
                     (&mut storage as *mut libc::sockaddr_storage).cast(),
                     sockaddr,
                 );
             }
-            (
-                storage,
-                mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
+
+            (storage, size_of::<libc::sockaddr_in6>() as libc::socklen_t)
         }
     }
 }
 
-fn set_nonblocking_and_cloexec(fd: RawFd) -> io::Result<()> {
-    let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if status < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+fn set_nonblocking_and_cloexec(fd: RawOsSocket) -> io::Result<()> {
+    let status = syscall!(fcntl(fd, libc::F_GETFL))?;
+    syscall!(fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK))?;
 
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let flags = syscall!(fcntl(fd, libc::F_GETFD))?;
+    syscall!(fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC))?;
 
     Ok(())
 }
 
-fn set_no_sigpipe(fd: RawFd) -> io::Result<()> {
-    let on: libc::c_int = 1;
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&on as *const libc::c_int).cast(),
-            mem::size_of_val(&on) as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
+fn set_no_sigpipe(fd: RawOsSocket) -> io::Result<()> {
+    syscall!(setsockopt(
+        fd,
+        libc::SOL_SOCKET,
+        libc::SO_NOSIGPIPE,
+        (&1 as *const libc::c_int).cast(),
+        size_of::<libc::c_int>() as libc::socklen_t,
+    ))?;
+
     Ok(())
 }
