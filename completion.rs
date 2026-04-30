@@ -25,7 +25,9 @@
 //!
 //! [`IOSocket::recv`]: super::IOSocket::recv
 
-use std::{ffi::CString, io, os::fd::RawFd};
+use std::{ffi::CString, io};
+
+use crate::sys::{fs::RawOsFile, net::RawOsSocket};
 
 use super::IOSocket;
 
@@ -273,45 +275,45 @@ pub enum Operation {
 
 /// Payload for an `accept(2)` operation.
 pub struct AcceptOp {
-    pub fd: RawFd,
+    pub fd: RawOsSocket,
 }
 
 /// Payload for a `recv(2)`-style operation.
 pub struct RecvOp {
-    pub fd: RawFd,
+    pub fd: RawOsSocket,
     pub buf: Vec<u8>,
     pub flags: i32,
 }
 
 /// Payload for a `send(2)`-style operation.
 pub struct SendOp {
-    pub fd: RawFd,
+    pub fd: RawOsSocket,
     pub buf: Vec<u8>,
     pub flags: i32,
 }
 
 /// Payload for a positional file read operation.
 pub struct PReadOp {
-    pub fd: RawFd,
+    pub fd: RawOsFile,
     pub buf: Vec<u8>,
     pub offset: u64,
 }
 
 /// Payload for a positional file write operation.
 pub struct PWriteOp {
-    pub fd: RawFd,
+    pub fd: RawOsFile,
     pub buf: Vec<u8>,
     pub offset: u64,
 }
 
 /// Payload for an `fsync(2)` operation.
 pub struct FsyncOp {
-    pub fd: RawFd,
+    pub fd: RawOsFile,
 }
 
 /// Payload for a file size query.
 pub struct SizeOp {
-    pub fd: RawFd,
+    pub fd: RawOsFile,
 }
 
 /// Payload for a `mkdir(2)` operation.
