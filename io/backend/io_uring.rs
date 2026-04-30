@@ -4,8 +4,10 @@ use std::{
     ffi::CString,
     io,
     mem::{self, MaybeUninit},
-    net::SocketAddr,
-    os::{fd::RawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
     ptr::NonNull,
     rc::Rc,
@@ -19,34 +21,12 @@ use crate::{
     IOSocket, MkdirCompletion, MkdirOp, OpenOptions, Operation, PReadCompletion, PReadOp,
     PWriteCompletion, PWriteOp, RecvCompletion, RecvOp, SendCompletion, SendOp, SizeCompletion,
     SizeOp,
+    sys::{self, fs::OsFile, net::OsSocket},
 };
 
 enum SocketKind {
     Listener,
     Stream,
-}
-
-struct OwnedFd {
-    fd: RawFd,
-}
-
-impl OwnedFd {
-    fn new(fd: RawFd) -> Self {
-        Self { fd }
-    }
-
-    fn raw(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl Drop for OwnedFd {
-    fn drop(&mut self) {
-        trace!("close fd={}", self.fd);
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
 }
 
 struct IoUringState {
@@ -57,12 +37,12 @@ struct IoUringState {
 
 struct IoUringFile {
     state: Rc<RefCell<IoUringState>>,
-    fd: Rc<OwnedFd>,
+    fd: Rc<OsFile>,
 }
 
 struct IoUringSocket {
     state: Rc<RefCell<IoUringState>>,
-    fd: Rc<RefCell<Option<Rc<OwnedFd>>>>,
+    fd: Rc<RefCell<Option<Rc<OsSocket>>>>,
     kind: Rc<RefCell<Option<SocketKind>>>,
 }
 
@@ -103,10 +83,12 @@ impl IoUringIO {
     }
 
     fn should_retry(completion: &CompletionInner, result: i32) -> bool {
-        let errno = -result;
         if result >= 0 {
             return false;
         }
+
+        let errno = -result;
+
         match completion.operation() {
             Operation::Accept(_) | Operation::Recv(_) | Operation::Send(_) => {
                 errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::EINTR
@@ -156,6 +138,7 @@ impl IoUringIO {
             }
             Operation::Nop => unreachable!("Nop cannot be queued"),
         };
+
         entry.user_data(c as *mut CompletionInner as u64)
     }
 
@@ -174,7 +157,9 @@ impl IoUringIO {
                 } else {
                     Ok(Box::new(IoUringSocket {
                         state: state.clone(),
-                        fd: Rc::new(RefCell::new(Some(Rc::new(OwnedFd::new(result as RawFd))))),
+                        fd: Rc::new(RefCell::new(Some(Rc::new(unsafe {
+                            OsSocket::from_raw_fd(result)
+                        })))),
                         kind: Rc::new(RefCell::new(Some(SocketKind::Stream))),
                     }) as Box<dyn IOSocket>)
                 };
@@ -254,153 +239,85 @@ impl IoUringIO {
             Operation::Nop => {}
         }
     }
-
-    fn open_fd(path: &Path, options: OpenOptions) -> io::Result<Rc<OwnedFd>> {
-        let path = c_string(path)?;
-        let mut flags = libc::O_CLOEXEC;
-        match (options.read, options.write) {
-            (true, true) => flags |= libc::O_RDWR,
-            (true, false) => flags |= libc::O_RDONLY,
-            (false, true) => flags |= libc::O_WRONLY,
-            (false, false) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "open requires read and/or write access",
-                ));
-            }
-        }
-        if options.create {
-            flags |= libc::O_CREAT;
-        }
-        if options.truncate {
-            flags |= libc::O_TRUNC;
-        }
-        trace!("open path={} flags=0x{flags:x}", path.to_string_lossy());
-        let fd = unsafe { libc::open(path.as_ptr(), flags, 0o644) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        trace!("open ok fd={fd}");
-        Ok(Rc::new(OwnedFd::new(fd)))
-    }
-
-    fn socket_fd(addr: SocketAddr) -> io::Result<Rc<OwnedFd>> {
-        let domain = match addr {
-            SocketAddr::V4(_) => libc::AF_INET,
-            SocketAddr::V6(_) => libc::AF_INET6,
-        };
-        trace!("socket domain={domain} type=SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC");
-        let fd = unsafe {
-            libc::socket(
-                domain,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        trace!("socket ok fd={fd}");
-        if matches!(addr, SocketAddr::V6(_)) {
-            let off: libc::c_int = 0;
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_V6ONLY,
-                    (&off as *const libc::c_int).cast(),
-                    mem::size_of_val(&off) as libc::socklen_t,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    libc::close(fd);
-                }
-                return Err(err);
-            }
-        }
-        Ok(Rc::new(OwnedFd::new(fd)))
-    }
 }
 
 impl IOFile for IoUringFile {
     fn pread(&self, c: &mut PReadCompletion, len: usize, offset: u64) -> io::Result<()> {
         let inner = c.inner_mut();
+
         inner.prepare(Operation::PRead(PReadOp {
-            fd: self.fd.raw(),
+            fd: self.fd.as_raw_fd(),
             buf: vec![0_u8; len],
             offset,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn pwrite(&self, c: &mut PWriteCompletion, buf: Vec<u8>, offset: u64) -> io::Result<()> {
         let inner = c.inner_mut();
+
         inner.prepare(Operation::PWrite(PWriteOp {
-            fd: self.fd.raw(),
+            fd: self.fd.as_raw_fd(),
             buf,
             offset,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn fsync(&self, c: &mut FsyncCompletion) -> io::Result<()> {
         let inner = c.inner_mut();
-        inner.prepare(Operation::Fsync(FsyncOp { fd: self.fd.raw() }));
+
+        inner.prepare(Operation::Fsync(FsyncOp {
+            fd: self.fd.as_raw_fd(),
+        }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn size(&self, c: &mut SizeCompletion) -> io::Result<()> {
         let inner = c.inner_mut();
-        inner.prepare(Operation::Size(SizeOp { fd: self.fd.raw() }));
+
+        inner.prepare(Operation::Size(SizeOp {
+            fd: self.fd.as_raw_fd(),
+        }));
         queue(&self.state, inner);
+
         Ok(())
     }
 }
 
-fn queue(state: &Rc<RefCell<IoUringState>>, c: &mut CompletionInner) {
-    state.borrow_mut().queued.push_back(NonNull::from(c));
-}
-
 impl IOSocket for IoUringSocket {
-    fn bind(&self, addr: SocketAddr) -> io::Result<()> {
-        let fd = IoUringIO::socket_fd(addr)?;
-        trace!("bind setup fd={} addr={addr}", fd.raw());
-        let on: libc::c_int = 1;
-        let rc = unsafe {
-            libc::setsockopt(
-                fd.raw(),
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                (&on as *const libc::c_int).cast(),
-                mem::size_of_val(&on) as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+    fn bind(&self, addr: std::net::SocketAddr) -> io::Result<()> {
+        let fd = sys::net::open_socket(addr)?;
+        trace!("bind setup fd={} addr={addr}", fd.as_raw_fd());
+
+        syscall!(setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&1 as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        ))?;
+
         let (storage, len) = socket_addr_to_raw(addr);
-        trace!("bind fd={} addr={} len={len}", fd.raw(), addr);
-        let rc = unsafe {
-            libc::bind(
-                fd.raw(),
-                (&storage as *const libc::sockaddr_storage).cast(),
-                len,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let rc = unsafe { libc::listen(fd.raw(), 128) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        *self.fd.borrow_mut() = Some(fd);
+        trace!("bind fd={} addr={} len={len}", fd.as_raw_fd(), addr);
+
+        syscall!(bind(
+            fd.as_raw_fd(),
+            (&storage as *const libc::sockaddr_storage).cast(),
+            len,
+        ))?;
+
+        syscall!(listen(fd.as_raw_fd(), 128))?;
+
+        *self.fd.borrow_mut() = Some(Rc::new(fd));
         *self.kind.borrow_mut() = Some(SocketKind::Listener);
+
         Ok(())
     }
 
@@ -411,13 +328,15 @@ impl IOSocket for IoUringSocket {
                 .borrow()
                 .as_ref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "listener is closed"))?
-                .raw(),
+                .as_raw_fd(),
+
             Some(SocketKind::Stream) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "accept called on stream socket",
                 ));
             }
+
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -425,9 +344,12 @@ impl IOSocket for IoUringSocket {
                 ));
             }
         };
+
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Accept(AcceptOp { fd }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
@@ -439,15 +361,18 @@ impl IOSocket for IoUringSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "recv called on closed socket")
             })?
-            .raw();
+            .as_raw_fd();
+
         match &*self.kind.borrow() {
             Some(SocketKind::Stream) => {}
+
             Some(SocketKind::Listener) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "recv called on listener socket",
                 ));
             }
+
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -455,13 +380,16 @@ impl IOSocket for IoUringSocket {
                 ));
             }
         }
+
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Recv(RecvOp {
             fd,
             buf: vec![0_u8; len],
             flags: libc::MSG_DONTWAIT,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
@@ -473,15 +401,18 @@ impl IOSocket for IoUringSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "send called on closed socket")
             })?
-            .raw();
+            .as_raw_fd();
+
         match &*self.kind.borrow() {
             Some(SocketKind::Stream) => {}
+
             Some(SocketKind::Listener) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "send called on listener socket",
                 ));
             }
+
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -490,12 +421,14 @@ impl IOSocket for IoUringSocket {
             }
         }
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Send(SendOp {
             fd,
             buf,
             flags: libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
@@ -507,15 +440,18 @@ impl IOSocket for IoUringSocket {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "set_nodelay on closed socket")
             })?
-            .raw();
+            .as_raw_fd();
+
         match &*self.kind.borrow() {
             Some(SocketKind::Stream) => {}
+
             Some(SocketKind::Listener) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "set_nodelay called on listener socket",
                 ));
             }
+
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -523,19 +459,17 @@ impl IOSocket for IoUringSocket {
                 ));
             }
         }
+
         let value: libc::c_int = if on { 1 } else { 0 };
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_NODELAY,
-                (&value as *const libc::c_int).cast(),
-                mem::size_of_val(&value) as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+
+        syscall!(setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&value as *const libc::c_int).cast(),
+            mem::size_of_val(&value) as libc::socklen_t
+        ))?;
+
         Ok(())
     }
 
@@ -549,7 +483,7 @@ impl IO for IoUringIO {
     fn open(&self, path: &Path, options: OpenOptions) -> io::Result<Box<dyn IOFile>> {
         Ok(Box::new(IoUringFile {
             state: self.state.clone(),
-            fd: Self::open_fd(path, options)?,
+            fd: Rc::new(sys::fs::open_file(path, options)?),
         }))
     }
 
@@ -563,16 +497,18 @@ impl IO for IoUringIO {
 
     fn mkdir(&self, c: &mut MkdirCompletion, path: &Path, mode: u32) -> io::Result<()> {
         let inner = c.inner_mut();
+
         inner.prepare(Operation::Mkdir(MkdirOp {
             path: c_string(path)?,
             mode,
         }));
         queue(&self.state, inner);
+
         Ok(())
     }
 
     fn backend_name(&self) -> &'static str {
-        "linux"
+        "iouring"
     }
 }
 
@@ -585,6 +521,7 @@ impl IOLoop for IoUringIO {
             let mut state = self.state.borrow_mut();
             let queued_len = state.queued.len();
             let mut submitted = 0;
+
             for _ in 0..queued_len {
                 let completion_ptr = match state.queued.pop_front() {
                     Some(completion) => completion,
@@ -597,8 +534,10 @@ impl IOLoop for IoUringIO {
                         state.queued.push_front(completion_ptr);
                         break;
                     }
+
                     size_ops.push(completion_ptr);
                     progressed = true;
+
                     continue;
                 }
 
@@ -606,10 +545,12 @@ impl IOLoop for IoUringIO {
                 let mut submission = state.ring.submission();
                 let pushed = unsafe { submission.push(&entry).is_ok() };
                 drop(submission);
+
                 if !pushed {
                     state.queued.push_front(completion_ptr);
                     break;
                 }
+
                 completion.mark_submitted();
                 state.inflight += 1;
                 submitted += 1;
@@ -678,7 +619,13 @@ fn io_uring_err(result: i32) -> io::Error {
     io::Error::from_raw_os_error(-result)
 }
 
-fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+fn queue(state: &Rc<RefCell<IoUringState>>, c: &mut CompletionInner) {
+    state.borrow_mut().queued.push_back(NonNull::from(c));
+}
+
+fn socket_addr_to_raw(addr: std::net::SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    use std::net::SocketAddr;
+
     match addr {
         SocketAddr::V4(addr) => {
             let sockaddr = libc::sockaddr_in {
@@ -689,18 +636,22 @@ fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::sockle
                 },
                 sin_zero: [0; 8],
             };
+
             let mut storage = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
+
             unsafe {
                 std::ptr::write(
                     (&mut storage as *mut libc::sockaddr_storage).cast(),
                     sockaddr,
                 );
             }
+
             (
                 storage,
                 mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
             )
         }
+
         SocketAddr::V6(addr) => {
             let sockaddr = libc::sockaddr_in6 {
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
@@ -711,13 +662,16 @@ fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::sockle
                 },
                 sin6_scope_id: addr.scope_id(),
             };
+
             let mut storage = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
+
             unsafe {
                 std::ptr::write(
                     (&mut storage as *mut libc::sockaddr_storage).cast(),
                     sockaddr,
                 );
             }
+
             (
                 storage,
                 mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,

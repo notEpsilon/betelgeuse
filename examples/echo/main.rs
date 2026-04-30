@@ -34,7 +34,7 @@ const ADDR: &str = "127.0.0.1:5555";
 
 fn main() -> io::Result<()> {
     let allocator = Global;
-    let io_loop = io_loop(allocator)?;
+    let io_loop = io_loop(allocator);
     let addr: SocketAddr = ADDR.parse().expect("valid address");
 
     let mut server = Server::start(allocator, io_loop.io(), addr)?;

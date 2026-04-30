@@ -21,7 +21,7 @@ use betelgeuse::{
 use tempfile::TempDir;
 
 fn make_loop() -> IOLoopHandle<Global> {
-    io_loop(Global).expect("io_loop construction failed")
+    io_loop(Global)
 }
 
 fn free_port() -> u16 {
@@ -59,7 +59,7 @@ macro_rules! io_test {
 io_test! {
     fn backend_name_survives_io_handle(io_loop) -> io::Result<()> {
         let name = io_loop.backend_name();
-        assert!(name == "linux" || name == "darwin");
+        assert!(name == "iouring" || name == "kqueue");
         assert_eq!(io_loop.io().backend_name(), name);
         Ok(())
     }

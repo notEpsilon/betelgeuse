@@ -18,7 +18,7 @@ use betelgeuse::{IOLoop, IOLoopHandle, io_loop, op, spawn, task::Task};
 use tempfile::TempDir;
 
 fn make_loop() -> IOLoopHandle<Global> {
-    io_loop(Global).expect("io_loop construction failed")
+    io_loop(Global)
 }
 
 fn run_task<T, A: Allocator + Clone + 'static>(

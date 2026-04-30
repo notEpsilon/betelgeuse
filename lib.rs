@@ -192,28 +192,9 @@ impl<A> IOLoop for IOLoopHandle<A> {
 }
 
 /// Creates the native backend for the current target OS as a shared loop-capable handle.
-pub fn io_loop<A: Allocator + Clone>(allocator: A) -> stdio::Result<IOLoopHandle<A>> {
-    #[cfg(target_os = "linux")]
-    {
-        let inner: Rc<dyn IOLoop> = Rc::new(io::linux::IoUringIO::new()?);
-        return Ok(IOLoopHandle::new(inner, allocator));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let inner: Rc<dyn IOLoop> = Rc::new(io::darwin::DarwinIO::new()?);
-        return Ok(IOLoopHandle::new(inner, allocator));
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = allocator;
-        Err(stdio::Error::new(
-            stdio::ErrorKind::Unsupported,
-            format!(
-                "betelgeuse is supported on Linux and macOS only (got {})",
-                std::env::consts::OS
-            ),
-        ))
-    }
+pub fn io_loop<A: Allocator + Clone>(allocator: A) -> IOLoopHandle<A> {
+    let inner: Rc<dyn IOLoop> = Rc::new(io::backend::platform_default());
+    return IOLoopHandle::new(inner, allocator);
 }
 
 impl<A> From<IOLoopHandle<A>> for IOHandle {
