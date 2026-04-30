@@ -25,13 +25,15 @@
 #![feature(coroutines)]
 #![feature(stmt_expr_attributes)]
 
-use std::{alloc::Allocator, io as stdio, net::SocketAddr, path::Path, rc::Rc};
-
 pub mod completion;
 pub mod io;
 pub mod op;
 pub mod slab;
 pub mod task;
+
+mod sys;
+
+use std::{alloc::Allocator, io as stdio, net::SocketAddr, path::Path, rc::Rc};
 
 pub use completion::{
     AcceptCompletion, AcceptOp, FsyncCompletion, FsyncOp, MkdirCompletion, MkdirOp,
